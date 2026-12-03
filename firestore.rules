@@ -1,0 +1,122 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signed() {
+      return request.auth != null;
+    }
+    function admin() {
+      return signed()
+        && request.auth.token.email == 'stkong10@gmail.com'
+        && request.auth.token.email_verified == true
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+    function validCode(code) {
+      return code is string
+        && code.matches('[0-9]{1,5}')
+        && code in get(/databases/$(database)/documents/event/roster).data.numbers;
+    }
+    function validSlot(slot) {
+      return slot is string
+        && slot.matches('(AB|CD)-((pM|pF|f1M|f2M|r6|b1F|b2F)-[1-4]|(f1F|f2F|r2)-[1-3]|(r1|r4|r5)-[1-6]|r3-([1-9]|1[0-2])|(b1M|b2M)-[1-5])');
+    }
+    function validSex(slot, sex) {
+      return (sex == 'M' || sex == 'F')
+        && (slot.matches('(AB|CD)-r[1-6]-[0-9]+')
+          || (sex == 'M' && slot.matches('(AB|CD)-[a-z0-9]+M-[0-9]+'))
+          || (sex == 'F' && slot.matches('(AB|CD)-[a-z0-9]+F-[0-9]+')));
+    }
+    function early(slot) {
+      return slot.matches('(AB|CD)-(p[MF]|f[12][MF])-[0-9]+');
+    }
+    function sameTeam(a, b) {
+      return (a.matches('AB-.*') && b.matches('AB-.*'))
+        || (a.matches('CD-.*') && b.matches('CD-.*'));
+    }
+    function hasExtra(p) {
+      return 'extraSlot' in p;
+    }
+    function basePlayer(p) {
+      return p.keys().hasAll(['slot','uid','sex'])
+        && p.keys().hasOnly(['slot','uid','sex'])
+        && p.uid is string && validSlot(p.slot) && validSex(p.slot,p.sex);
+    }
+    function dualPlayer(p) {
+      return p.keys().hasAll(['slot','uid','sex','extraSlot','extraUid'])
+        && p.keys().hasOnly(['slot','uid','sex','extraSlot','extraUid'])
+        && p.sex == 'F' && p.uid is string && p.extraUid is string
+        && validSlot(p.slot) && validSlot(p.extraSlot)
+        && validSex(p.slot,'F') && validSex(p.extraSlot,'F')
+        && sameTeam(p.slot,p.extraSlot) && early(p.slot) != early(p.extraSlot);
+    }
+    function pairedSlot(code, slot, uid, sex) {
+      let s = getAfter(/databases/$(database)/documents/slots/$(slot)).data;
+      return s.code == code && s.uid == uid && s.sex == sex;
+    }
+    function linkedPlayer(code, slot, uid, sex) {
+      let p = getAfter(/databases/$(database)/documents/players/$(code)).data;
+      return p.sex == sex
+        && ((p.slot == slot && p.uid == uid)
+          || (p.get('extraSlot','') == slot && p.get('extraUid','') == uid));
+    }
+    function addExtra(code, old, next) {
+      return !hasExtra(old) && basePlayer(old) && dualPlayer(next)
+        && validCode(code)
+        && next.slot == old.slot && next.uid == old.uid && next.sex == old.sex
+        && next.extraUid == request.auth.uid
+        && !exists(/databases/$(database)/documents/slots/$(next.extraSlot))
+        && pairedSlot(code,next.extraSlot,next.extraUid,next.sex);
+    }
+    function removeOne(old, next) {
+      return dualPlayer(old) && basePlayer(next) && old.sex == next.sex
+        && ((next.slot == old.slot && next.uid == old.uid
+            && !existsAfter(/databases/$(database)/documents/slots/$(old.extraSlot)))
+          || (next.slot == old.extraSlot && next.uid == old.extraUid
+            && !existsAfter(/databases/$(database)/documents/slots/$(old.slot))));
+    }
+    function unlinked(code, slot) {
+      return !existsAfter(/databases/$(database)/documents/players/$(code))
+        || (getAfter(/databases/$(database)/documents/players/$(code)).data.slot != slot
+          && getAfter(/databases/$(database)/documents/players/$(code)).data.get('extraSlot','') != slot);
+    }
+    match /event/roster {
+      allow read: if signed();
+      allow create, update: if admin()
+        && request.resource.data.numbers is list
+        && request.resource.data.numbers.size() == 154
+        && request.resource.data.numbers.toSet().size() == 154;
+      allow delete: if admin();
+    }
+    match /players/{code} {
+      allow read: if signed();
+      allow create: if signed() && validCode(code)
+        && basePlayer(request.resource.data)
+        && request.resource.data.uid == request.auth.uid
+        && !exists(/databases/$(database)/documents/slots/$(request.resource.data.slot))
+        && pairedSlot(code,request.resource.data.slot,request.auth.uid,request.resource.data.sex);
+      allow update: if signed()
+        && (addExtra(code,resource.data,request.resource.data)
+          || removeOne(resource.data,request.resource.data));
+      allow delete: if signed() && !hasExtra(resource.data)
+        && !existsAfter(/databases/$(database)/documents/slots/$(resource.data.slot));
+    }
+    match /slots/{slot} {
+      allow read: if signed();
+      allow create: if signed() && validSlot(slot)
+        && request.resource.data.keys().hasAll(['code','uid','sex'])
+        && request.resource.data.keys().hasOnly(['code','uid','sex'])
+        && validCode(request.resource.data.code)
+        && request.resource.data.uid == request.auth.uid
+        && validSex(slot,request.resource.data.sex)
+        && linkedPlayer(request.resource.data.code,slot,request.auth.uid,request.resource.data.sex);
+      allow update: if false;
+      allow delete: if signed() && unlinked(resource.data.code,slot);
+    }
+    match /event/score {
+      allow read: if signed();
+      allow create, update, delete: if admin();
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
